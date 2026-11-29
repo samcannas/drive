@@ -71,6 +71,24 @@ pub trait LocalSide: Send + Sync + 'static {
     }
 }
 
+/// Exact Windows device names (`NUL`, `con`, `COM1`, `LPT¹`, …), ignoring the trailing dots and
+/// spaces Windows strips. With an extension (`nul.txt`) they are ordinary files on current
+/// Windows, so those don't count.
+pub fn is_windows_device_name(name: &str) -> bool {
+    let base = name.trim_end_matches(['.', ' ']).to_ascii_uppercase();
+    matches!(
+        base.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].iter().any(|p| {
+        base.strip_prefix(p).is_some_and(|d| {
+            matches!(
+                d,
+                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    })
+}
+
 /// Names that are safe on every platform Drive supports (Windows rules are the strictest).
 pub fn valid_portable_name(name: &str) -> bool {
     if name.is_empty() || name == "." || name == ".." || name.len() > 255 {
@@ -124,6 +142,12 @@ pub fn valid_unix_name(name: &str) -> bool {
 
 /// Temporary/lock files that should never be uploaded.
 pub fn is_ignored_name(name: &str) -> bool {
+    // On Windows, opening `…\NUL` opens the null device, not the file (os error 1,
+    // "Incorrect function"). Such files are made by accident, e.g. `cmd 2> nul` run from a
+    // Unix-style shell, and can't be read by normal programs, so they never sync.
+    if cfg!(windows) && is_windows_device_name(name) {
+        return true;
+    }
     let lower = name.to_ascii_lowercase();
     lower == "desktop.ini"
         || lower == "thumbs.db"
@@ -149,6 +173,14 @@ mod tests {
         assert!(!valid_portable_name("CON.txt"));
         assert!(!valid_portable_name("trailing."));
         assert!(valid_unix_name("a:b"));
+        assert!(is_windows_device_name("NUL"));
+        assert!(is_windows_device_name("nul"));
+        assert!(is_windows_device_name("com1"));
+        assert!(is_windows_device_name("Aux. "));
+        assert!(!is_windows_device_name("nul.txt"));
+        assert!(!is_windows_device_name("console"));
+        assert!(!is_windows_device_name("COM10"));
+        assert_eq!(is_ignored_name("NUL"), cfg!(windows));
         assert!(is_ignored_name("~$Report.docx"));
         assert!(is_ignored_name("video.mp4.crdownload"));
         assert!(!is_ignored_name("notes.txt"));

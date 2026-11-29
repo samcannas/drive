@@ -867,3 +867,46 @@ async fn upload_tonight_holds_one_file_without_the_overnight_setting() {
     a.sync().await;
     assert!(item(&a, "later.mov").is_none(), "uploaded after Upload now");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unsyncable_items_leave_the_queue() {
+    let (mem, remote) = vault();
+    let a = device(remote, "A");
+    a.write("ok.txt", b"fine");
+    // Too long once encrypted: reported once, then off the queue instead of retried forever.
+    let long = format!("{}.png", "x".repeat(180));
+    a.write(&long, b"img");
+    a.idle().await;
+    assert!(
+        a.engine
+            .issues()
+            .unwrap()
+            .iter()
+            .any(|i| i.kind == IssueKind::InvalidName),
+        "the long name is reported"
+    );
+    assert_eq!(a.engine.db().pending_count().unwrap(), 0);
+    a.engine.refresh_status();
+    assert_eq!(a.engine.status().pending, 0);
+    assert!(mem.snapshot().keys().all(|k| !k.contains(&long)));
+
+    // A queued item whose name is never synced (e.g. a stray Windows `NUL` file left over
+    // from an older version) is dropped from the queue, not uploaded.
+    if cfg!(windows) {
+        let id = a.engine.node_by_path("ok.txt").unwrap().unwrap().id;
+        a.engine
+            .db()
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE node SET name = 'NUL', name_key = 'nul', remote_id = NULL, pending = 1, dirty = 1 WHERE id = ?1",
+                    [id],
+                )
+                .map(|_| ())
+            })
+            .unwrap();
+        a.idle().await;
+        let n = a.engine.db().node(id).unwrap().unwrap();
+        assert_eq!(n.pending, 0);
+        assert!(n.remote_id.is_none(), "NUL was not uploaded");
+    }
+}

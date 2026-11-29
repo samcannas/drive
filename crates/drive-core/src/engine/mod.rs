@@ -2397,6 +2397,12 @@ impl Engine {
             if self.in_flight.lock().unwrap().len() >= max {
                 break;
             }
+            // Never in the cloud and never will be (e.g. a Windows `NUL` file, or a name that
+            // became ignored): take it off the queue instead of retrying it forever.
+            if !n.deleted && n.remote_id.is_none() && is_ignored_name(&n.name) {
+                self.drop_from_queue(n.id, pending::PUSH | pending::MOVE);
+                continue;
+            }
             if self.in_flight.lock().unwrap().contains(&n.id) {
                 continue;
             }
@@ -2473,6 +2479,20 @@ impl Engine {
         Ok(self.parent_remote_id(n)?.is_some())
     }
 
+    /// Clears pending bits of an item that must not be synced, and its transfer issue.
+    fn drop_from_queue(&self, id: NodeId, bits: i64) {
+        let _ = self.db.write(|tx| {
+            tx.execute(
+                "UPDATE node SET pending = pending & ~?2, attempts = 0, retry_at_ms = 0, last_error = NULL
+                 WHERE id = ?1",
+                params![id, bits],
+            )
+            .map(|_| ())
+        });
+        self.clear_issue(&format!("transfer:{id}"));
+        self.status_changed.notify_one();
+    }
+
     async fn run_item(self: &Arc<Self>, n: Node) -> std::result::Result<(), (Node, EngineError)> {
         let r = if n.deleted {
             self.push_trash(&n).await
@@ -2527,7 +2547,23 @@ impl Engine {
                             Some(&path),
                             &format!("\"{path}\" can't be uploaded: {msg}. Rename it to sync it."),
                         );
-                        (86_400_000, false)
+                        // Retrying can't help, and a waiting item would keep the status at
+                        // "Syncing" forever. Renaming (or editing) the file queues it again.
+                        let bit = if n.pending & pending::PUSH != 0 {
+                            pending::PUSH
+                        } else {
+                            pending::MOVE
+                        };
+                        let _ = self.db.write(|tx| {
+                            tx.execute(
+                                "UPDATE node SET pending = pending & ~?2, attempts = 0, retry_at_ms = 0, last_error = ?3
+                                 WHERE id = ?1",
+                                params![n.id, bit, e.to_string()],
+                            )
+                            .map(|_| ())
+                        });
+                        self.status_changed.notify_one();
+                        return;
                     }
                     RemoteError::Quota => {
                         self.issue(
