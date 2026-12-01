@@ -1175,13 +1175,18 @@ impl Manager {
                 )
             } else if let Some(p) = &r.problem {
                 (BackupState::Problem, Some(p.clone()))
-            } else if r.scanning || !linked {
+            } else if r.scanning {
                 let d = if s.files > 0 {
-                    format!("Checking {} files…", fmt_count(s.files))
+                    format!("Reading {} files on this PC…", fmt_count(s.files))
                 } else {
                     "Looking through the folder…".to_string()
                 };
                 (BackupState::Scanning, Some(d))
+            } else if !linked {
+                (
+                    BackupState::Scanning,
+                    Some("Checking which files are already in the cloud…".to_string()),
+                )
             } else if waiting && s.pending > 0 {
                 (BackupState::Waiting, Some(status.headline.clone()))
             } else if s.pending > 0 || s.done_files < s.files {

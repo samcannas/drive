@@ -11,7 +11,7 @@ pub mod api;
 pub mod chunked;
 pub mod meta;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -24,7 +24,7 @@ use reqwest::{Method, StatusCode, header};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::{Mutex, Semaphore};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::remote::{ByteStream, Kind, Remote, RemoteEntry, RemoteError, RemoteTree, UploadBody};
 
@@ -38,6 +38,11 @@ pub const PROBE_TARGET: &str = "apis.uloz.to:443";
 /// users can set their own key in Settings.
 pub const DEFAULT_APP_TOKEN: &str = r#";HG%7jW6@6/8vx">R;f("#;
 
+/// One folder's direct subfolders and files.
+type FolderListing = (Vec<api::Folder>, Vec<api::File>);
+
+/// Folders listed at once when the cloud has to be listed folder by folder.
+const WALK_PARALLEL: usize = 8;
 const PAGE: usize = 500;
 const USER_AGENT: &str = concat!(
     "Drive/",
@@ -519,40 +524,65 @@ impl UlozClient {
         root: &str,
     ) -> Result<(Vec<api::Folder>, Vec<api::File>), RemoteError> {
         match self.list_tree_recursive(root).await {
-            Ok(Some(t)) => return Ok(t),
-            Ok(None) => debug!("recursive listing inconsistent; walking folders"),
+            Ok(Ok(t)) => return Ok(t),
+            Ok(Err(why)) => {
+                info!("quick cloud listing not usable ({why}); listing folder by folder")
+            }
             Err(
                 e @ (RemoteError::Auth(_) | RemoteError::Network(_) | RemoteError::RateLimited),
             ) => return Err(e),
-            Err(e) => debug!("recursive listing failed ({e}); walking folders"),
+            Err(e) => info!("quick cloud listing failed ({e}); listing folder by folder"),
         }
+        // One level at a time, several folders at once (the pacer still caps concurrent calls).
+        let started = std::time::Instant::now();
         let mut folders = Vec::new();
         let mut files = Vec::new();
-        let mut queue = VecDeque::from([root.to_string()]);
-        while let Some(slug) = queue.pop_front() {
-            let subs = self.list_folders(&slug, false).await?;
-            queue.extend(subs.iter().map(|f| f.slug.clone()));
-            files.extend(self.list_files(&slug, false).await?);
-            folders.extend(subs);
+        let mut level = vec![root.to_string()];
+        while !level.is_empty() {
+            let results: Vec<Result<FolderListing, RemoteError>> =
+                futures::stream::iter(level.drain(..).map(|slug| async move {
+                    let subs = self.list_folders(&slug, false).await?;
+                    let fs = self.list_files(&slug, false).await?;
+                    Ok((subs, fs))
+                }))
+                .buffer_unordered(WALK_PARALLEL)
+                .collect()
+                .await;
+            for r in results {
+                let (subs, fs) = r?;
+                level.extend(subs.iter().map(|f| f.slug.clone()));
+                files.extend(fs);
+                folders.extend(subs);
+            }
         }
+        info!(
+            "listed {} folders and {} files folder by folder in {:.0} s",
+            folders.len(),
+            files.len(),
+            started.elapsed().as_secs_f32()
+        );
         Ok((folders, files))
     }
 
     async fn list_tree_recursive(
         &self,
         root: &str,
-    ) -> Result<Option<(Vec<api::Folder>, Vec<api::File>)>, RemoteError> {
+    ) -> Result<Result<(Vec<api::Folder>, Vec<api::File>), String>, RemoteError> {
         let folders = self.list_folders(root, true).await?;
         let known: HashSet<&str> = folders
             .iter()
             .map(|f| f.slug.as_str())
             .chain([root])
             .collect();
-        if folders
+        if let Some(f) = folders
             .iter()
-            .any(|f| !known.contains(f.parent_folder_slug.as_deref().unwrap_or("")))
+            .find(|f| !known.contains(f.parent_folder_slug.as_deref().unwrap_or("")))
         {
-            return Ok(None);
+            return Ok(Err(format!(
+                "folder {} has a parent outside the listing ({} folders)",
+                f.slug,
+                folders.len()
+            )));
         }
         // If `depth` were ignored we'd only see direct children: every folder that claims to
         // have subfolders must have at least one in the listing.
@@ -560,34 +590,43 @@ impl UlozClient {
             .iter()
             .filter_map(|f| f.parent_folder_slug.as_deref())
             .collect();
-        if folders
+        let missing_subfolders = folders
             .iter()
-            .any(|f| f.has_subfolder == Some(true) && !parents.contains(f.slug.as_str()))
-        {
-            return Ok(None);
+            .filter(|f| f.has_subfolder == Some(true) && !parents.contains(f.slug.as_str()))
+            .count();
+        if missing_subfolders > 0 {
+            return Ok(Err(format!(
+                "{missing_subfolders} of {} folders report subfolders that weren't listed",
+                folders.len()
+            )));
         }
         let files = self.list_files(root, true).await?;
-        if files
+        let stray = files
             .iter()
-            .any(|f| !known.contains(f.folder_slug.as_deref().unwrap_or("")))
-        {
-            return Ok(None);
+            .filter(|f| !known.contains(f.folder_slug.as_deref().unwrap_or("")))
+            .count();
+        if stray > 0 {
+            return Ok(Err(format!(
+                "{stray} of {} files are in folders outside the listing",
+                files.len()
+            )));
         }
         // Cross-check the file count against the server's recursive folder statistics, so a
         // partial listing can never be mistaken for deletions.
         match self.folder_stats(root).await {
             Ok(stats) if stats.files_count >= 0 && stats.files_count as usize != files.len() => {
-                debug!(
-                    "recursive listing found {} files, server reports {}",
+                let incomplete = files.iter().filter(|f| f.is_incomplete).count();
+                let trashed = files.iter().filter(|f| f.is_in_trash).count();
+                return Ok(Err(format!(
+                    "listed {} files ({incomplete} incomplete, {trashed} in the trash) but uloz.to counts {}",
                     files.len(),
                     stats.files_count
-                );
-                return Ok(None);
+                )));
             }
             Ok(_) => {}
             Err(e) => debug!("folder statistics unavailable: {e}"),
         }
-        Ok(Some((folders, files)))
+        Ok(Ok((folders, files)))
     }
 
     async fn folder_stats(&self, folder: &str) -> Result<api::FolderSize, RemoteError> {

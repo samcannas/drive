@@ -395,6 +395,13 @@ impl Db {
         })
     }
 
+    pub fn kv_delete(&self, key: &str) -> rusqlite::Result<()> {
+        self.write(|tx| {
+            tx.execute("DELETE FROM kv WHERE key = ?1", [key])
+                .map(|_| ())
+        })
+    }
+
     pub fn kv_set(&self, key: &str, value: &str) -> rusqlite::Result<()> {
         self.write(|tx| {
             tx.execute(

@@ -345,6 +345,10 @@ impl Engine {
         if n.changed_ms > now - debounce {
             return waiting("Waiting for the file to finish changing");
         }
+        let cfg = self.config();
+        if (cfg.mirror || cfg.scan_before_upload) && !self.mirror_linked() {
+            return waiting("Waiting until the cloud copy has been checked");
+        }
         if self.parent_remote_id(n).ok().flatten().is_none() {
             return waiting("Waiting for its folder to be created");
         }

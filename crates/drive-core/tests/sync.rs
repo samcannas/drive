@@ -910,3 +910,29 @@ async fn unsyncable_items_leave_the_queue() {
         assert!(n.remote_id.is_none(), "NUL was not uploaded");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_keeps_backups_matched_with_the_cloud() {
+    let (_mem, remote) = vault();
+    let db = Arc::new(Db::open_in_memory().unwrap());
+    let cfg = EngineConfig {
+        scan_before_upload: true,
+        ..config("A")
+    };
+    // Never matched: uploads wait for the first cloud scan.
+    let e = Engine::new(db.clone(), remote.clone(), cfg.clone()).unwrap();
+    assert!(!e.mirror_linked());
+    drop(e);
+
+    // Matched before (a scan was applied): a restart doesn't hold uploads back.
+    db.kv_set("last_sync_ms", "1700000000000").unwrap();
+    let e = Engine::new(db.clone(), remote.clone(), cfg.clone()).unwrap();
+    assert!(e.mirror_linked(), "linked again right after a restart");
+
+    // A folder was added and not matched yet: still waits, also across a restart.
+    e.set_local_ready(false);
+    assert!(!e.mirror_linked());
+    drop(e);
+    let e = Engine::new(db.clone(), remote, cfg).unwrap();
+    assert!(!e.mirror_linked(), "a pending re-match survives restarts");
+}

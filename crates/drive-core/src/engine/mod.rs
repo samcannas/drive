@@ -38,6 +38,9 @@ use local::{LocalItem, LocalSide, is_ignored_name};
 use plan::{Change, PlanError, PlanInput};
 use throttle::{Throttle, metered};
 
+/// Set while the cloud copy must be matched with the local items again before uploading.
+const KV_RELINK_NEEDED: &str = "relink_needed";
+
 /// More pending local deletions than this (files) need the user's confirmation.
 pub const LOCAL_DELETE_GUARD: u32 = 500;
 
@@ -322,6 +325,10 @@ impl Engine {
         });
         let mirror = cfg.mirror;
         let gated = cfg.mirror || cfg.scan_before_upload;
+        // Uploads wait for a cloud scan only until the cloud copy has been matched with the
+        // local items once. After that the database knows what is in the cloud, so a restart
+        // doesn't hold every upload back for a full listing (hours for big backups).
+        let linked_before = last_sync > 0 && db.kv_get(KV_RELINK_NEEDED)?.is_none();
         let engine = Arc::new(Self {
             up: shared.up,
             down: shared.down,
@@ -330,7 +337,7 @@ impl Engine {
             upload_slots: shared.upload_slots,
             owns_slots,
             local_ready: AtomicBool::new(!mirror),
-            mirror_linked: AtomicBool::new(!gated),
+            mirror_linked: AtomicBool::new(!gated || linked_before),
             mirror_roots: Mutex::new(HashSet::new()),
             hydrate_permits: Semaphore::new(cfg.max_parallel_transfers.max(1)),
             db,
@@ -1466,9 +1473,17 @@ impl Engine {
     pub async fn scan_once(&self) -> Result<()> {
         self.scanning.store(true, Ordering::Relaxed);
         let start_seq = self.op_seq.load(Ordering::SeqCst);
+        let started = std::time::Instant::now();
         let result = self.remote.scan().await;
         let out = match result {
             Ok(tree) => {
+                let secs = started.elapsed().as_secs_f32();
+                if secs >= 30.0 {
+                    info!(
+                        "listing the cloud took {secs:.0} s ({} items)",
+                        tree.entries.len()
+                    );
+                }
                 self.note_remote_ok();
                 self.apply_scan(tree, start_seq)
             }
@@ -1611,7 +1626,7 @@ impl Engine {
         if let Some(me) = self.me.get().and_then(|w| w.upgrade()) {
             me.resume_pins();
         }
-        self.mirror_linked.store(true, Ordering::SeqCst);
+        self.mark_linked();
         // Files just recognised as already in the cloud can be freed now (on-demand folders).
         self.wake_evictor.notify_one();
         let now = now_ms();
@@ -2046,7 +2061,7 @@ impl Engine {
         } else {
             self.clear_issue("mass_delete:remote");
         }
-        self.mirror_linked.store(true, Ordering::SeqCst);
+        self.mark_linked();
         let now = now_ms();
         self.last_sync_ms.store(now, Ordering::Relaxed);
         let _ = self.db.kv_set("last_sync_ms", &now.to_string());
@@ -2067,8 +2082,17 @@ impl Engine {
         } else {
             self.local_ready.store(false, Ordering::SeqCst);
             self.mirror_linked.store(false, Ordering::SeqCst);
+            // A folder was added or turned back on: match it with the cloud copy again before
+            // uploading, also if Drive restarts in between.
+            let _ = self.db.kv_set(KV_RELINK_NEEDED, "1");
         }
         self.status_changed.notify_one();
+    }
+
+    /// Records that the cloud copy now matches the local items.
+    fn mark_linked(&self) {
+        self.mirror_linked.store(true, Ordering::SeqCst);
+        let _ = self.db.kv_delete(KV_RELINK_NEEDED);
     }
 
     /// Mirror engines: whether the cloud copy has been matched up with the local folders.
